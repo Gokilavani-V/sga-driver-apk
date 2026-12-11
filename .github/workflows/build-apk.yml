@@ -1,0 +1,130 @@
+name: Build SGA Driver APK
+
+# Run from GitHub: Actions tab -> "Build SGA Driver APK" -> Run workflow
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  APP_URL: https://gokilavani-v.github.io/sga-driver/
+  APP_ID: com.sgagroup.driver
+  APP_NAME: SGA Driver
+  KS_PASS: sgadriver2026
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Create the app project
+        run: |
+          mkdir -p app/www && cd app
+          cat > package.json <<EOF
+          {
+            "name": "sga-driver-apk",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "@capacitor/core": "7.6.11",
+              "@capacitor/cli": "7.6.11",
+              "@capacitor/android": "7.6.11",
+              "@capacitor/local-notifications": "7.0.7",
+              "@capacitor-community/background-geolocation": "1.3.2"
+            }
+          }
+          EOF
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "${APP_ID}",
+            "appName": "${APP_NAME}",
+            "webDir": "www",
+            "server": { "url": "${APP_URL}", "cleartext": false },
+            "android": { "useLegacyBridge": true, "allowMixedContent": false }
+          }
+          EOF
+          cat > www/index.html <<'EOF'
+          <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+          <body style="font-family:sans-serif;background:#0f2d52;color:#fff;text-align:center;padding-top:40vh">
+          <h2>SGA Driver</h2><p>No internet. Please switch on mobile data and reopen the app.</p></body></html>
+          EOF
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: App icon, splash, version
+        run: |
+          pip install --quiet pillow
+          curl -fsSL "${APP_URL}icon-512.png" -o /tmp/icon.png
+          python3 - <<'EOF'
+          import os, glob, re
+          from PIL import Image
+          res = 'app/android/app/src/main/res'
+          icon = Image.open('/tmp/icon.png').convert('RGBA')
+          # use plain PNG launcher icons (remove adaptive xml so our icon is used)
+          for d in glob.glob(res + '/mipmap-anydpi-v26'):
+              for f in glob.glob(d + '/*'): os.remove(f)
+              os.rmdir(d)
+          for f in glob.glob(res + '/mipmap-*/ic_launcher*.png'):
+              size = Image.open(f).size
+              icon.resize(size, Image.LANCZOS).save(f)
+          for f in glob.glob(res + '/drawable*/splash.png'):
+              w, h = Image.open(f).size
+              bg = Image.new('RGBA', (w, h), (15, 45, 82, 255))
+              s = int(min(w, h) * 0.35)
+              bg.paste(icon.resize((s, s), Image.LANCZOS), ((w - s) // 2, (h - s) // 2))
+              bg.convert('RGB').save(f)
+          g = 'app/android/app/build.gradle'
+          t = open(g).read()
+          run = os.environ.get('GITHUB_RUN_NUMBER', '1')
+          t = re.sub(r'versionCode \d+', 'versionCode ' + run, t)
+          t = re.sub(r'versionName "[^"]*"', 'versionName "1.0.' + run + '"', t)
+          open(g, 'w').write(t)
+          EOF
+
+      - name: Build
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Signing key (created once, kept in this repo)
+        run: |
+          if [ ! -f sga-driver.jks ]; then
+            keytool -genkeypair -v -keystore sga-driver.jks -alias sga -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=SGA Group, O=SGA Group, C=IN"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add sga-driver.jks
+            git commit -m "Add APK signing key"
+            git push
+          fi
+
+      - name: Sign APK
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          IN=app/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          $BT/zipalign -f -p 4 "$IN" aligned.apk
+          $BT/apksigner sign --ks sga-driver.jks --ks-key-alias sga --ks-pass pass:$KS_PASS --key-pass pass:$KS_PASS --out SGA-Driver.apk aligned.apk
+          $BT/apksigner verify SGA-Driver.apk
+          ls -la SGA-Driver.apk
+
+      - name: Publish download link
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: SGA Driver app – build ${{ github.run_number }}
+          body: "Download SGA-Driver.apk below and install on the driver phone."
+          files: SGA-Driver.apk
+          make_latest: true
