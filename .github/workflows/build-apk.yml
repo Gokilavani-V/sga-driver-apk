@@ -93,6 +93,115 @@ jobs:
           open(g, 'w').write(t)
           EOF
 
+      - name: Phone setup helper (location always, battery, auto start)
+        run: |
+          D=app/android/app/src/main/java/com/sgagroup/driver
+          mkdir -p $D
+          cat > $D/MainActivity.java <<'EOF'
+          package com.sgagroup.driver;
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+          public class MainActivity extends BridgeActivity {
+            @Override public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(SgaSetupPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          EOF
+          cat > $D/SgaSetupPlugin.java <<'EOF'
+          package com.sgagroup.driver;
+          import android.Manifest;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.location.LocationManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "SgaSetup")
+          public class SgaSetupPlugin extends Plugin {
+            private boolean has(String p) { return ContextCompat.checkSelfPermission(getContext(), p) == PackageManager.PERMISSION_GRANTED; }
+            private boolean fine() { return has(Manifest.permission.ACCESS_FINE_LOCATION); }
+            private boolean bg() { return Build.VERSION.SDK_INT < 29 ? fine() : has(Manifest.permission.ACCESS_BACKGROUND_LOCATION); }
+            private boolean battery() {
+              if (Build.VERSION.SDK_INT < 23) return true;
+              PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+              return pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+            }
+            private boolean gps() {
+              LocationManager lm = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+              try { return lm != null && lm.isProviderEnabled(LocationManager.GPS_PROVIDER); } catch (Exception e) { return false; }
+            }
+            private boolean start(Intent i) {
+              try { i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); getContext().startActivity(i); return true; } catch (Exception e) { return false; }
+            }
+            private void appSettings() {
+              start(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getContext().getPackageName())));
+            }
+
+            @PluginMethod public void status(PluginCall call) {
+              JSObject r = new JSObject();
+              r.put("fine", fine()); r.put("bg", bg()); r.put("battery", battery()); r.put("gps", gps());
+              r.put("maker", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase());
+              r.put("sdk", Build.VERSION.SDK_INT);
+              call.resolve(r);
+            }
+            @PluginMethod public void askLocation(PluginCall call) {
+              if (!fine()) ActivityCompat.requestPermissions(getActivity(), new String[]{ Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION }, 701);
+              else if (Build.VERSION.SDK_INT >= 29 && !bg()) ActivityCompat.requestPermissions(getActivity(), new String[]{ Manifest.permission.ACCESS_BACKGROUND_LOCATION }, 702);
+              call.resolve();
+            }
+            @PluginMethod public void askBattery(PluginCall call) {
+              if (Build.VERSION.SDK_INT >= 23 && !battery()) {
+                if (!start(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getContext().getPackageName()))))
+                  if (!start(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) appSettings();
+              }
+              call.resolve();
+            }
+            @PluginMethod public void openGps(PluginCall call) { start(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)); call.resolve(); }
+            @PluginMethod public void openAppSettings(PluginCall call) { appSettings(); call.resolve(); }
+            @PluginMethod public void openAutostart(PluginCall call) {
+              String[][] list = {
+                {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"},
+                {"com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity"},
+                {"com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"},
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"},
+                {"com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"}
+              };
+              boolean ok = false;
+              for (String[] c : list) { Intent i = new Intent(); i.setComponent(new ComponentName(c[0], c[1])); if (start(i)) { ok = true; break; } }
+              if (!ok) appSettings();
+              JSObject r = new JSObject(); r.put("opened", ok); call.resolve(r);
+            }
+          }
+          EOF
+          python3 - <<'PY'
+          m = 'app/android/app/src/main/AndroidManifest.xml'
+          t = open(m).read()
+          add = ''
+          for p in ['ACCESS_BACKGROUND_LOCATION', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION']:
+              if 'android.permission.' + p not in t: add += '    <uses-permission android:name="android.permission.' + p + '" />\n'
+          t = t.replace('<application', add + '    <application', 1)
+          open(m, 'w').write(t)
+          PY
+          grep -n "uses-permission" app/android/app/src/main/AndroidManifest.xml
+
       - name: Build
         run: |
           cd app/android
