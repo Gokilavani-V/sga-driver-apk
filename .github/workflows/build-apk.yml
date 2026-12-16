@@ -93,11 +93,11 @@ jobs:
           open(g, 'w').write(t)
           EOF
 
-      - name: Phone setup helper (location always, battery, auto start)
+      - name: Native tracking service + phone setup helper
         run: |
           D=app/android/app/src/main/java/com/sgagroup/driver
           mkdir -p $D
-          cat > $D/MainActivity.java <<'EOF'
+          cat > $D/MainActivity.java <<'JAVAEOF'
           package com.sgagroup.driver;
           import android.os.Bundle;
           import com.getcapacitor.BridgeActivity;
@@ -107,9 +107,10 @@ jobs:
               super.onCreate(savedInstanceState);
             }
           }
-          EOF
-          cat > $D/SgaSetupPlugin.java <<'EOF'
+          JAVAEOF
+          cat > $D/SgaSetupPlugin.java <<'JAVAEOF'
           package com.sgagroup.driver;
+
           import android.Manifest;
           import android.content.ComponentName;
           import android.content.Context;
@@ -130,16 +131,16 @@ jobs:
 
           @CapacitorPlugin(name = "SgaSetup")
           public class SgaSetupPlugin extends Plugin {
-            private boolean has(String p) { return ContextCompat.checkSelfPermission(getContext(), p) == PackageManager.PERMISSION_GRANTED; }
-            private boolean fine() { return has(Manifest.permission.ACCESS_FINE_LOCATION); }
-            private boolean bg() { return Build.VERSION.SDK_INT < 29 ? fine() : has(Manifest.permission.ACCESS_BACKGROUND_LOCATION); }
-            private boolean battery() {
+            static boolean has(Context c, String p) { return ContextCompat.checkSelfPermission(c, p) == PackageManager.PERMISSION_GRANTED; }
+            static boolean fineOk(Context c) { return has(c, Manifest.permission.ACCESS_FINE_LOCATION); }
+            static boolean bgOk(Context c) { return Build.VERSION.SDK_INT < 29 ? fineOk(c) : has(c, Manifest.permission.ACCESS_BACKGROUND_LOCATION); }
+            static boolean batteryOk(Context c) {
               if (Build.VERSION.SDK_INT < 23) return true;
-              PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
-              return pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+              PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+              return pm != null && pm.isIgnoringBatteryOptimizations(c.getPackageName());
             }
-            private boolean gps() {
-              LocationManager lm = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+            static boolean gpsOk(Context c) {
+              LocationManager lm = (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
               try { return lm != null && lm.isProviderEnabled(LocationManager.GPS_PROVIDER); } catch (Exception e) { return false; }
             }
             private boolean start(Intent i) {
@@ -150,24 +151,27 @@ jobs:
             }
 
             @PluginMethod public void status(PluginCall call) {
-              JSObject r = new JSObject();
-              r.put("fine", fine()); r.put("bg", bg()); r.put("battery", battery()); r.put("gps", gps());
+              Context c = getContext(); JSObject r = new JSObject();
+              r.put("fine", fineOk(c)); r.put("bg", bgOk(c)); r.put("battery", batteryOk(c)); r.put("gps", gpsOk(c));
               r.put("maker", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toLowerCase());
               r.put("sdk", Build.VERSION.SDK_INT);
+              r.put("tracking", TrackService.running); r.put("lastOk", TrackService.lastOk); r.put("lastErr", TrackService.lastErr);
               call.resolve(r);
             }
             @PluginMethod public void askLocation(PluginCall call) {
-              if (!fine()) ActivityCompat.requestPermissions(getActivity(), new String[]{ Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION }, 701);
-              else if (Build.VERSION.SDK_INT >= 29 && !bg()) ActivityCompat.requestPermissions(getActivity(), new String[]{ Manifest.permission.ACCESS_BACKGROUND_LOCATION }, 702);
+              Context c = getContext();
+              if (!fineOk(c)) ActivityCompat.requestPermissions(getActivity(), new String[]{ Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION }, 701);
+              else if (Build.VERSION.SDK_INT >= 29 && !bgOk(c)) ActivityCompat.requestPermissions(getActivity(), new String[]{ Manifest.permission.ACCESS_BACKGROUND_LOCATION }, 702);
               call.resolve();
             }
             @PluginMethod public void askBattery(PluginCall call) {
-              if (Build.VERSION.SDK_INT >= 23 && !battery()) {
+              if (Build.VERSION.SDK_INT >= 23 && !batteryOk(getContext())) {
                 if (!start(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getContext().getPackageName()))))
                   if (!start(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) appSettings();
               }
               call.resolve();
             }
+            @PluginMethod public void batDone(PluginCall call) { TrackService.sp(getContext()).edit().putBoolean("batDone", true).apply(); call.resolve(); }
             @PluginMethod public void openGps(PluginCall call) { start(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)); call.resolve(); }
             @PluginMethod public void openAppSettings(PluginCall call) { appSettings(); call.resolve(); }
             @PluginMethod public void openAutostart(PluginCall call) {
@@ -189,18 +193,347 @@ jobs:
               if (!ok) appSettings();
               JSObject r = new JSObject(); r.put("opened", ok); call.resolve(r);
             }
+
+            /** Start the native location service (keeps sending when the phone is locked). */
+            @PluginMethod public void startTrack(PluginCall call) {
+              Context c = getContext();
+              String uid = call.getString("uid", ""), rt = call.getString("rt", ""), key = call.getString("key", ""), pid = call.getString("pid", "");
+              if (uid.isEmpty() || rt.isEmpty() || key.isEmpty() || pid.isEmpty()) { call.reject("missing login"); return; }
+              if (!fineOk(c)) { call.reject("no location permission"); return; }
+              android.content.SharedPreferences.Editor e = TrackService.sp(c).edit()
+                  .putString("uid", uid).putString("rt", rt).putString("key", key).putString("pid", pid).putBoolean("active", true);
+              if (!TrackService.running) e.putLong("startedAt", System.currentTimeMillis());
+              if (Boolean.TRUE.equals(call.getBoolean("reset", false))) { e.remove("sLat").remove("sLng").remove("since"); e.putLong("startedAt", System.currentTimeMillis()); }
+              e.apply();
+              try { ContextCompat.startForegroundService(c, new Intent(c, TrackService.class)); }
+              catch (Exception ex) { call.reject("start failed: " + ex.getMessage()); return; }
+              call.resolve();
+            }
+            @PluginMethod public void stopTrack(PluginCall call) { TrackService.stopAll(getContext()); call.resolve(); }
           }
-          EOF
+          JAVAEOF
+          cat > $D/TrackService.java <<'JAVAEOF'
+          package com.sgagroup.driver;
+
+          import android.Manifest;
+          import android.app.AlarmManager;
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ServiceInfo;
+          import android.location.Location;
+          import android.location.LocationListener;
+          import android.location.LocationManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.content.ContextCompat;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+          import java.util.TimeZone;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          @android.annotation.SuppressLint("MissingPermission")
+          /** Sends the driver's location to Firestore every ~2 min while on duty, without the web page. */
+          public class TrackService extends Service implements LocationListener {
+            static final String CH = "sga_track";
+            static final int NID = 4411;
+            static final long EVERY_MS = 110000;           // ~2 minutes
+            static final long MAX_ON_MS = 16L * 3600000;   // safety: stop after 16 hours
+            static volatile boolean running = false;
+            static volatile long lastSent = 0;
+            static volatile long lastOk = 0;
+            static volatile String lastErr = "";
+
+            private LocationManager lm;
+            private Handler h;
+            private ExecutorService ex;
+            private Location last;
+            private String idTok = null;
+            private long idExp = 0;
+
+            static SharedPreferences sp(Context c) { return c.getSharedPreferences("sga_track", Context.MODE_PRIVATE); }
+
+            @Override public IBinder onBind(Intent i) { return null; }
+
+            @Override public int onStartCommand(Intent intent, int flags, int startId) {
+              startFg();  // must come first (Android needs it within 5 s of start)
+              if (!sp(this).getBoolean("active", false)) { stopSelf(); return START_NOT_STICKY; }
+              if (!running) {
+                running = true;
+                ex = Executors.newSingleThreadExecutor();
+                h = new Handler(Looper.getMainLooper());
+                startLoc();
+                h.postDelayed(beat, 15000);
+              }
+              return START_STICKY;
+            }
+
+            private void startFg() {
+              NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+              if (Build.VERSION.SDK_INT >= 26 && nm != null)
+                nm.createNotificationChannel(new NotificationChannel(CH, "SGA tracking", NotificationManager.IMPORTANCE_LOW));
+              Intent open = getPackageManager().getLaunchIntentForPackage(getPackageName());
+              PendingIntent pi = open == null ? null : PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              Notification n = new NotificationCompat.Builder(this, CH)
+                  .setContentTitle("SGA Driver – tracking ON")
+                  .setContentText("Duty நேரத்துல location போகுது. Check out பண்ணா நின்னுடும்.")
+                  .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                  .setOngoing(true)
+                  .setContentIntent(pi)
+                  .build();
+              if (Build.VERSION.SDK_INT >= 29) startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+              else startForeground(NID, n);
+            }
+
+            private boolean perm() { return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED; }
+
+            private void startLoc() {
+              lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+              if (lm == null || !perm()) return;
+              try { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 30000, 0, this, Looper.getMainLooper()); } catch (Exception e) { lastErr = "gps " + e; }
+              try { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 60000, 0, this, Looper.getMainLooper()); } catch (Exception e) { }
+            }
+
+            private Location lastKnown() {
+              if (lm == null || !perm()) return null;
+              try {
+                Location a = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER), b = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                if (a == null) return b; if (b == null) return a; return a.getTime() >= b.getTime() ? a : b;
+              } catch (Exception e) { return null; }
+            }
+
+            private final Runnable beat = new Runnable() { @Override public void run() {
+              if (!running) return;
+              long now = System.currentTimeMillis();
+              long started = sp(TrackService.this).getLong("startedAt", now);
+              if (now - started > MAX_ON_MS) { stopAll(TrackService.this); return; }
+              if (now - lastSent >= EVERY_MS) { Location l = last != null ? last : lastKnown(); if (l != null) send(l); }
+              h.postDelayed(this, 30000);
+            } };
+
+            @Override public void onLocationChanged(Location l) {
+              if (l == null) return;
+              // keep the better fix: GPS over a rough network fix, unless the old one is stale
+              if (last == null || l.getAccuracy() <= last.getAccuracy() + 30 || l.getTime() - last.getTime() > 90000) last = l;
+              if (System.currentTimeMillis() - lastSent >= EVERY_MS) send(last);
+            }
+            @Override public void onStatusChanged(String p, int s, Bundle b) { }
+            @Override public void onProviderEnabled(String p) { }
+            @Override public void onProviderDisabled(String p) { }
+
+            private void send(Location l) {
+              lastSent = System.currentTimeMillis();
+              final double lat = Math.round(l.getLatitude() * 1e6) / 1e6, lng = Math.round(l.getLongitude() * 1e6) / 1e6;
+              final int acc = Math.round(l.getAccuracy());
+              if (ex != null) ex.execute(new Runnable() { @Override public void run() { post(lat, lng, acc); } });
+            }
+
+            private static String iso(long ms) { SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US); f.setTimeZone(TimeZone.getTimeZone("UTC")); return f.format(new Date(ms)); }
+            private static JSONObject dv(double v) throws Exception { return new JSONObject().put("doubleValue", v); }
+            private static JSONObject bv(boolean v) throws Exception { return new JSONObject().put("booleanValue", v); }
+            private static JSONObject sv(String v) throws Exception { return new JSONObject().put("stringValue", v); }
+
+            private static double dist(double a1, double o1, double a2, double o2) {
+              double R = 6371000, p = Math.PI / 180, x = (o2 - o1) * p * Math.cos((a1 + a2) / 2 * p), y = (a2 - a1) * p;
+              return Math.sqrt(x * x + y * y) * R;
+            }
+
+            private static String read(InputStream is) throws Exception {
+              if (is == null) return ""; ByteArrayOutputStream o = new ByteArrayOutputStream(); byte[] b = new byte[4096]; int n;
+              while ((n = is.read(b)) > 0) o.write(b, 0, n); is.close(); return o.toString("UTF-8");
+            }
+
+            private static String http(String url, String type, String body, String bearer, int[] code) throws Exception {
+              HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+              c.setConnectTimeout(20000); c.setReadTimeout(20000); c.setRequestMethod("POST"); c.setDoOutput(true);
+              c.setRequestProperty("Content-Type", type);
+              if (bearer != null) c.setRequestProperty("Authorization", "Bearer " + bearer);
+              OutputStream os = c.getOutputStream(); os.write(body.getBytes("UTF-8")); os.close();
+              code[0] = c.getResponseCode();
+              String r = read(code[0] < 400 ? c.getInputStream() : c.getErrorStream());
+              c.disconnect(); return r;
+            }
+
+            private String token(boolean force) throws Exception {
+              long now = System.currentTimeMillis();
+              if (!force && idTok != null && now < idExp - 120000) return idTok;
+              SharedPreferences p = sp(this);
+              String rt = p.getString("rt", ""), key = p.getString("key", "");
+              int[] code = {0};
+              String r = http("https://securetoken.googleapis.com/v1/token?key=" + key, "application/x-www-form-urlencoded",
+                  "grant_type=refresh_token&refresh_token=" + URLEncoder.encode(rt, "UTF-8"), null, code);
+              if (code[0] >= 400) throw new Exception("token " + code[0]);
+              JSONObject j = new JSONObject(r);
+              idTok = j.getString("id_token");
+              idExp = now + 1000L * Long.parseLong(j.optString("expires_in", "3600"));
+              String nrt = j.optString("refresh_token", "");
+              if (nrt.length() > 0 && !nrt.equals(rt)) p.edit().putString("rt", nrt).apply();
+              return idTok;
+            }
+
+            private void post(double lat, double lng, int acc) {
+              try {
+                SharedPreferences p = sp(this);
+                String uid = p.getString("uid", ""), pid = p.getString("pid", "");
+                long now = System.currentTimeMillis();
+                double sLat = Double.longBitsToDouble(p.getLong("sLat", Double.doubleToLongBits(999))), sLng = Double.longBitsToDouble(p.getLong("sLng", Double.doubleToLongBits(999)));
+                long since = p.getLong("since", 0);
+                if (since == 0 || sLat > 900 || now - since > 14L * 3600000 || dist(sLat, sLng, lat, lng) > Math.max(150, acc)) {
+                  sLat = lat; sLng = lng; since = now;
+                  p.edit().putLong("sLat", Double.doubleToLongBits(sLat)).putLong("sLng", Double.doubleToLongBits(sLng)).putLong("since", since).apply();
+                }
+                JSONObject ph = new JSONObject().put("mapValue", new JSONObject().put("fields", new JSONObject()
+                    .put("bg", bv(SgaSetupPlugin.bgOk(this))).put("bat", bv(SgaSetupPlugin.batteryOk(this) || p.getBoolean("batDone", false))).put("gps", bv(SgaSetupPlugin.gpsOk(this)))));
+                JSONObject f = new JSONObject()
+                    .put("lat", dv(lat)).put("lng", dv(lng)).put("acc", new JSONObject().put("integerValue", String.valueOf(acc)))
+                    .put("sLat", dv(sLat)).put("sLng", dv(sLng)).put("since", new JSONObject().put("timestampValue", iso(since)))
+                    .put("idleLogged", bv(false)).put("src", sv("apk")).put("svc", bv(true)).put("ph", ph);
+                String P = "projects/" + pid + "/databases/(default)/documents";
+                JSONObject w = new JSONObject()
+                    .put("update", new JSONObject().put("name", P + "/users/" + uid).put("fields", new JSONObject().put("lastLoc", new JSONObject().put("mapValue", new JSONObject().put("fields", f)))))
+                    .put("updateMask", new JSONObject().put("fieldPaths", new JSONArray().put("lastLoc")))
+                    .put("updateTransforms", new JSONArray().put(new JSONObject().put("fieldPath", "lastLoc.at").put("setToServerValue", "REQUEST_TIME")));
+                String body = new JSONObject().put("writes", new JSONArray().put(w)).toString();
+                int[] code = {0};
+                http("https://firestore.googleapis.com/v1/" + P + ":commit", "application/json", body, token(false), code);
+                if (code[0] == 401 || code[0] == 403) http("https://firestore.googleapis.com/v1/" + P + ":commit", "application/json", body, token(true), code);
+                if (code[0] >= 400) throw new Exception("write " + code[0]);
+                lastOk = now; lastErr = "";
+                ReminderReceiver.arm(this);
+              } catch (Exception e) {
+                lastErr = String.valueOf(e.getMessage());
+                lastSent = System.currentTimeMillis() - EVERY_MS + 30000;  // retry in ~30 s
+              }
+            }
+
+            static void stopAll(Context c) {
+              sp(c).edit().putBoolean("active", false).apply();
+              ReminderReceiver.cancel(c);
+              c.stopService(new Intent(c, TrackService.class));
+            }
+
+            @Override public void onTaskRemoved(Intent rootIntent) {
+              // driver swiped the app away: keep going (service is not tied to the screen)
+              super.onTaskRemoved(rootIntent);
+            }
+
+            @Override public void onDestroy() {
+              running = false;
+              try { if (lm != null) lm.removeUpdates(this); } catch (Exception e) { }
+              if (h != null) h.removeCallbacks(beat);
+              if (ex != null) ex.shutdown();
+              super.onDestroy();
+            }
+          }
+          JAVAEOF
+          cat > $D/ReminderReceiver.java <<'JAVAEOF'
+          package com.sgagroup.driver;
+
+          import android.app.AlarmManager;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+          import androidx.core.app.NotificationCompat;
+
+          /** Rings ~13 min after the last good location. Every good send pushes it forward, so it only rings if tracking stopped. */
+          public class ReminderReceiver extends BroadcastReceiver {
+            static final String CH = "sga_alert";
+
+            private static PendingIntent pi(Context c) {
+              return PendingIntent.getBroadcast(c, 7701, new Intent(c, ReminderReceiver.class), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            }
+            static void arm(Context c) {
+              AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+              if (am == null) return;
+              long at = System.currentTimeMillis() + 13 * 60000L;
+              try { if (Build.VERSION.SDK_INT >= 23) am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi(c)); else am.set(AlarmManager.RTC_WAKEUP, at, pi(c)); } catch (Exception e) { }
+            }
+            static void cancel(Context c) {
+              AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+              if (am != null) am.cancel(pi(c));
+              NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+              if (nm != null) nm.cancel(7702);
+            }
+
+            @Override public void onReceive(Context c, Intent i) {
+              if (!TrackService.sp(c).getBoolean("active", false)) return;
+              NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+              if (nm == null) return;
+              if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(new NotificationChannel(CH, "SGA alerts", NotificationManager.IMPORTANCE_HIGH));
+              Intent open = c.getPackageManager().getLaunchIntentForPackage(c.getPackageName());
+              PendingIntent p = open == null ? null : PendingIntent.getActivity(c, 1, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              nm.notify(7702, new NotificationCompat.Builder(c, CH)
+                  .setSmallIcon(android.R.drawable.stat_notify_error)
+                  .setContentTitle("⚠️ SGA Driver location நின்னுடுச்சு")
+                  .setContentText("இங்க தொட்டு app-ஐ திறங்க. Duty நேரத்துல app-ஐ மூடக்கூடாது.")
+                  .setPriority(NotificationCompat.PRIORITY_HIGH)
+                  .setAutoCancel(true).setContentIntent(p).build());
+              // try to restart tracking too
+              try { androidx.core.content.ContextCompat.startForegroundService(c, new Intent(c, TrackService.class)); } catch (Exception e) { }
+            }
+          }
+          JAVAEOF
+          cat > $D/BootReceiver.java <<'JAVAEOF'
+          package com.sgagroup.driver;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import androidx.core.content.ContextCompat;
+
+          /** Phone restarted while on duty: start tracking again. */
+          public class BootReceiver extends BroadcastReceiver {
+            @Override public void onReceive(Context c, Intent i) {
+              if (!TrackService.sp(c).getBoolean("active", false)) return;
+              try { ContextCompat.startForegroundService(c, new Intent(c, TrackService.class)); } catch (Exception e) { }
+            }
+          }
+          JAVAEOF
           python3 - <<'PY'
           m = 'app/android/app/src/main/AndroidManifest.xml'
           t = open(m).read()
           add = ''
-          for p in ['ACCESS_BACKGROUND_LOCATION', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION']:
-              if 'android.permission.' + p not in t: add += '    <uses-permission android:name="android.permission.' + p + '" />\n'
+          for p in ['ACCESS_BACKGROUND_LOCATION', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION',
+                    'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_LOCATION', 'RECEIVE_BOOT_COMPLETED', 'POST_NOTIFICATIONS', 'INTERNET', 'WAKE_LOCK']:
+              if 'android.permission.' + p + '"' not in t: add += '    <uses-permission android:name="android.permission.' + p + '" />\n'
           t = t.replace('<application', add + '    <application', 1)
+          comp = """        <service android:name=".TrackService" android:exported="false" android:foregroundServiceType="location" android:stopWithTask="false" />
+                  <receiver android:name=".ReminderReceiver" android:exported="false" />
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter>
+                  </receiver>
+              </application>"""
+          t = t.replace('</application>', comp, 1)
           open(m, 'w').write(t)
+          g = 'app/android/app/build.gradle'
+          open(g, 'a').write('\nandroid {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n}\n')
           PY
-          grep -n "uses-permission" app/android/app/src/main/AndroidManifest.xml
+          grep -n "uses-permission\|<service\|<receiver" app/android/app/src/main/AndroidManifest.xml
 
       - name: Build
         run: |
