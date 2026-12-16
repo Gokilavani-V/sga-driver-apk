@@ -258,7 +258,8 @@ jobs:
           public class TrackService extends Service implements LocationListener {
             static final String CH = "sga_track";
             static final int NID = 4411;
-            static final long EVERY_MS = 110000;           // ~2 minutes
+            static final long EVERY_MS = 110000;           // ~2 minutes while moving
+            static final long STILL_EVERY_MS = 290000;     // ~5 minutes when parked 10+ min (saves battery)
             static final long MAX_ON_MS = 16L * 3600000;   // safety: stop after 16 hours
             static volatile boolean running = false;
             static volatile long lastSent = 0;
@@ -311,7 +312,8 @@ jobs:
             private void startLoc() {
               lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
               if (lm == null || !perm()) return;
-              try { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 30000, 0, this, Looper.getMainLooper()); } catch (Exception e) { lastErr = "gps " + e; }
+              // GPS is NOT kept on all the time (battery / heat). Network location (cheap) runs in the background,
+              // and GPS is switched on for a few seconds only when it is time to send (see gpsBurst).
               try { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 60000, 0, this, Looper.getMainLooper()); } catch (Exception e) { }
             }
 
@@ -328,15 +330,51 @@ jobs:
               long now = System.currentTimeMillis();
               long started = sp(TrackService.this).getLong("startedAt", now);
               if (now - started > MAX_ON_MS) { stopAll(TrackService.this); return; }
-              if (now - lastSent >= EVERY_MS) { Location l = last != null ? last : lastKnown(); if (l != null) send(l); }
+              if (!burst && now - lastSent >= every()) gpsBurst();
               h.postDelayed(this, 30000);
             } };
 
+            private boolean burst = false;
+            private long every() {
+              long since = sp(this).getLong("since", 0);
+              return since > 0 && System.currentTimeMillis() - since > 10 * 60000L ? STILL_EVERY_MS : EVERY_MS;
+            }
+            /** Switch GPS on until one good fix (or 25 s), send it, switch GPS off. */
+            private void gpsBurst() {
+              burst = true;
+              final Burst b = new Burst();
+              try { if (lm != null && perm()) lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 0, 0, b, Looper.getMainLooper()); } catch (Exception e) { }
+              h.postDelayed(new Runnable() { @Override public void run() { b.finish(); } }, 25000);
+            }
+
+            private class Burst implements LocationListener {
+              private Location best = null;
+              private boolean done = false;
+              @Override public void onLocationChanged(Location l) {
+                if (l == null) return;
+                if (best == null || l.getAccuracy() < best.getAccuracy()) best = l;
+                if (l.getAccuracy() <= 30) finish();
+              }
+              @Override public void onStatusChanged(String p, int s, Bundle x) { }
+              @Override public void onProviderEnabled(String p) { }
+              @Override public void onProviderDisabled(String p) { }
+              void finish() {
+                if (done) return; done = true;
+                try { if (lm != null) lm.removeUpdates(this); } catch (Exception e) { }
+                burst = false;
+                if (!running) return;
+                Location l = best;
+                // indoors GPS may be worse than a fresh network fix
+                if (l == null || (last != null && last.getAccuracy() + 20 < l.getAccuracy() && System.currentTimeMillis() - last.getTime() < 180000)) l = last;
+                if (l == null) l = lastKnown();
+                if (l != null) send(l); else lastSent = System.currentTimeMillis() - every() + 60000;
+              }
+            }
+
             @Override public void onLocationChanged(Location l) {
+              // network fixes: just remember them (used if GPS finds nothing indoors)
               if (l == null) return;
-              // keep the better fix: GPS over a rough network fix, unless the old one is stale
               if (last == null || l.getAccuracy() <= last.getAccuracy() + 30 || l.getTime() - last.getTime() > 90000) last = l;
-              if (System.currentTimeMillis() - lastSent >= EVERY_MS) send(last);
             }
             @Override public void onStatusChanged(String p, int s, Bundle b) { }
             @Override public void onProviderEnabled(String p) { }
