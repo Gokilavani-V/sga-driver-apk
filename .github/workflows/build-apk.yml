@@ -230,6 +230,8 @@ jobs:
           import android.location.Location;
           import android.location.LocationListener;
           import android.location.LocationManager;
+          import android.net.ConnectivityManager;
+          import android.net.NetworkInfo;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Handler;
@@ -240,7 +242,13 @@ jobs:
           import androidx.core.content.ContextCompat;
           import org.json.JSONArray;
           import org.json.JSONObject;
+          import java.io.BufferedReader;
           import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.FileReader;
+          import java.util.ArrayList;
+          import java.util.List;
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
@@ -282,6 +290,7 @@ jobs:
               if (!sp(this).getBoolean("active", false)) { stopSelf(); return START_NOT_STICKY; }
               if (!running) {
                 running = true;
+                try { queued = qf().exists() && qf().length() > 0; } catch (Exception e) { }
                 ex = Executors.newSingleThreadExecutor();
                 h = new Handler(Looper.getMainLooper());
                 startLoc();
@@ -330,13 +339,21 @@ jobs:
               long now = System.currentTimeMillis();
               long started = sp(TrackService.this).getLong("startedAt", now);
               if (now - started > MAX_ON_MS) { stopAll(TrackService.this); return; }
-              if (!burst && now - lastSent >= every()) gpsBurst();
+              if (!burst && now - lastSent >= every()) {
+                if (!SgaSetupPlugin.gpsOk(TrackService.this)) {        // driver switched Location OFF: note it
+                  lastSent = now;
+                  if (ex != null) ex.execute(new Runnable() { @Override public void run() { record(System.currentTimeMillis(), 0, 0, 0, true); flush(); } });
+                } else gpsBurst();
+              } else if (queued && ex != null && now - lastFlushTry > 60000) {   // net may be back: send what is saved
+                lastFlushTry = now;
+                ex.execute(new Runnable() { @Override public void run() { flush(); } });
+              }
               h.postDelayed(this, 30000);
             } };
 
             private boolean burst = false;
             private long every() {
-              long since = sp(this).getLong("since", 0);
+              long since = sp(this).getLong("rSince", 0);
               return since > 0 && System.currentTimeMillis() - since > 10 * 60000L ? STILL_EVERY_MS : EVERY_MS;
             }
             /** Switch GPS on until one good fix (or 25 s), send it, switch GPS off. */
@@ -382,9 +399,64 @@ jobs:
 
             private void send(Location l) {
               lastSent = System.currentTimeMillis();
+              final long t = System.currentTimeMillis();
               final double lat = Math.round(l.getLatitude() * 1e6) / 1e6, lng = Math.round(l.getLongitude() * 1e6) / 1e6;
-              final int acc = Math.round(l.getAccuracy());
-              if (ex != null) ex.execute(new Runnable() { @Override public void run() { post(lat, lng, acc); } });
+              final int acc = t - l.getTime() > 300000 ? Math.max(500, Math.round(l.getAccuracy())) : Math.round(l.getAccuracy());  // old fix = rough
+              if (ex != null) ex.execute(new Runnable() { @Override public void run() { record(t, lat, lng, acc, false); flush(); } });
+            }
+
+            // ---- offline store: every point goes to a file first, then is sent when there is internet ----
+            static volatile boolean queued = false;
+            private long lastFlushTry = 0;
+            private File qf() { return new File(getFilesDir(), "trk_queue.jsonl"); }
+
+            private List<String> readQueue() {
+              List<String> out = new ArrayList<String>();
+              try { if (!qf().exists()) return out; BufferedReader r = new BufferedReader(new FileReader(qf())); String ln;
+                while ((ln = r.readLine()) != null) if (ln.trim().length() > 0) out.add(ln); r.close(); } catch (Exception e) { }
+              return out;
+            }
+            private void writeQueue(List<String> lines) {
+              try { FileOutputStream o = new FileOutputStream(qf(), false); StringBuilder b = new StringBuilder();
+                for (String x : lines) b.append(x).append('\n'); o.write(b.toString().getBytes("UTF-8")); o.close(); } catch (Exception e) { }
+              queued = !lines.isEmpty();
+            }
+
+            /** Save one point on the phone (works with mobile data OFF). */
+            private void record(long t, double lat, double lng, int acc, boolean off) {
+              try {
+                JSONObject j = new JSONObject().put("t", t);
+                if (off) j.put("off", true); else j.put("lat", lat).put("lng", lng).put("acc", acc);
+                FileOutputStream o = new FileOutputStream(qf(), true); o.write((j.toString() + "\n").getBytes("UTF-8")); o.close();
+                if (!off) {   // local "same place since" (decides 2 min vs 5 min interval, works offline)
+                  SharedPreferences p = sp(this);
+                  double rLat = Double.longBitsToDouble(p.getLong("rLat", Double.doubleToLongBits(999))), rLng = Double.longBitsToDouble(p.getLong("rLng", Double.doubleToLongBits(999)));
+                  if (rLat > 900 || dist(rLat, rLng, lat, lng) > Math.max(150, acc))
+                    p.edit().putLong("rLat", Double.doubleToLongBits(lat)).putLong("rLng", Double.doubleToLongBits(lng)).putLong("rSince", t).apply();
+                }
+                queued = true;
+                ReminderReceiver.arm(this);                 // tracking is alive (rings only if recording stops)
+                List<String> all = readQueue();
+                if (all.size() > 3000) writeQueue(all.subList(all.size() - 3000, all.size()));
+              } catch (Exception e) { lastErr = "save " + e.getMessage(); }
+            }
+
+            private boolean online() {
+              try { ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                NetworkInfo ni = cm == null ? null : cm.getActiveNetworkInfo(); return ni != null && ni.isConnected(); } catch (Exception e) { return true; }
+            }
+
+            /** Send saved points (up to 300 at a time): one route document + the driver's latest position. */
+            private void flush() {
+              if (!online()) return;
+              for (int round = 0; round < 10; round++) {
+                List<String> all = readQueue();
+                if (all.isEmpty()) { queued = false; return; }
+                int n = Math.min(300, all.size());
+                if (!postBatch(all.subList(0, n))) return;
+                List<String> nowQ = readQueue();
+                writeQueue(new ArrayList<String>(nowQ.subList(Math.min(n, nowQ.size()), nowQ.size())));
+              }
             }
 
             private static String iso(long ms) { SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US); f.setTimeZone(TimeZone.getTimeZone("UTC")); return f.format(new Date(ms)); }
@@ -430,38 +502,62 @@ jobs:
               return idTok;
             }
 
-            private void post(double lat, double lng, int acc) {
+            private boolean postBatch(List<String> lines) {
               try {
                 SharedPreferences p = sp(this);
                 String uid = p.getString("uid", ""), pid = p.getString("pid", "");
-                long now = System.currentTimeMillis();
+                JSONArray pts = new JSONArray();
+                JSONObject lastReal = null; boolean lastOff = false; long first = 0, lastT = 0, offAt = 0;
                 double sLat = Double.longBitsToDouble(p.getLong("sLat", Double.doubleToLongBits(999))), sLng = Double.longBitsToDouble(p.getLong("sLng", Double.doubleToLongBits(999)));
                 long since = p.getLong("since", 0);
-                if (since == 0 || sLat > 900 || now - since > 14L * 3600000 || dist(sLat, sLng, lat, lng) > Math.max(150, acc)) {
-                  sLat = lat; sLng = lng; since = now;
-                  p.edit().putLong("sLat", Double.doubleToLongBits(sLat)).putLong("sLng", Double.doubleToLongBits(sLng)).putLong("since", since).apply();
+                for (String ln : lines) {
+                  JSONObject j = new JSONObject(ln); long t = j.getLong("t"); boolean off = j.optBoolean("off", false);
+                  if (first == 0) first = t; lastT = t;
+                  JSONObject f = new JSONObject().put("t", new JSONObject().put("integerValue", String.valueOf(t)));
+                  if (off) { f.put("off", bv(true)); lastOff = true; offAt = t; }
+                  else {
+                    double lat = j.getDouble("lat"), lng = j.getDouble("lng"); int acc = j.optInt("acc", 0);
+                    f.put("lat", dv(lat)).put("lng", dv(lng)).put("acc", new JSONObject().put("integerValue", String.valueOf(acc)));
+                    if (since == 0 || sLat > 900 || t - since > 14L * 3600000 || dist(sLat, sLng, lat, lng) > Math.max(150, acc)) { sLat = lat; sLng = lng; since = t; }
+                    lastReal = j; lastOff = false;
+                  }
+                  pts.put(new JSONObject().put("mapValue", new JSONObject().put("fields", f)));
                 }
-                JSONObject ph = new JSONObject().put("mapValue", new JSONObject().put("fields", new JSONObject()
-                    .put("bg", bv(SgaSetupPlugin.bgOk(this))).put("bat", bv(SgaSetupPlugin.batteryOk(this) || p.getBoolean("batDone", false))).put("gps", bv(SgaSetupPlugin.gpsOk(this)))));
-                JSONObject f = new JSONObject()
-                    .put("lat", dv(lat)).put("lng", dv(lng)).put("acc", new JSONObject().put("integerValue", String.valueOf(acc)))
-                    .put("sLat", dv(sLat)).put("sLng", dv(sLng)).put("since", new JSONObject().put("timestampValue", iso(since)))
-                    .put("idleLogged", bv(false)).put("src", sv("apk")).put("svc", bv(true)).put("ph", ph);
                 String P = "projects/" + pid + "/databases/(default)/documents";
-                JSONObject w = new JSONObject()
-                    .put("update", new JSONObject().put("name", P + "/users/" + uid).put("fields", new JSONObject().put("lastLoc", new JSONObject().put("mapValue", new JSONObject().put("fields", f)))))
-                    .put("updateMask", new JSONObject().put("fieldPaths", new JSONArray().put("lastLoc")))
-                    .put("updateTransforms", new JSONArray().put(new JSONObject().put("fieldPath", "lastLoc.at").put("setToServerValue", "REQUEST_TIME")));
-                String body = new JSONObject().put("writes", new JSONArray().put(w)).toString();
+                SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+                JSONObject trk = new JSONObject()
+                    .put("uid", sv(uid)).put("day", sv(df.format(new Date(first))))
+                    .put("from", new JSONObject().put("timestampValue", iso(first))).put("to", new JSONObject().put("timestampValue", iso(lastT)))
+                    .put("n", new JSONObject().put("integerValue", String.valueOf(lines.size())))
+                    .put("pts", new JSONObject().put("arrayValue", new JSONObject().put("values", pts)));
+                JSONArray writes = new JSONArray().put(new JSONObject()
+                    .put("update", new JSONObject().put("name", P + "/trk/" + uid + "_" + first).put("fields", trk))
+                    .put("updateTransforms", new JSONArray().put(new JSONObject().put("fieldPath", "sentAt").put("setToServerValue", "REQUEST_TIME"))));
+                if (lastReal != null) {
+                  JSONObject ph = new JSONObject().put("mapValue", new JSONObject().put("fields", new JSONObject()
+                      .put("bg", bv(SgaSetupPlugin.bgOk(this))).put("bat", bv(SgaSetupPlugin.batteryOk(this) || p.getBoolean("batDone", false))).put("gps", bv(SgaSetupPlugin.gpsOk(this)))));
+                  JSONObject f = new JSONObject()
+                      .put("lat", dv(lastReal.getDouble("lat"))).put("lng", dv(lastReal.getDouble("lng"))).put("acc", new JSONObject().put("integerValue", String.valueOf(lastReal.optInt("acc", 0))))
+                      .put("at", new JSONObject().put("timestampValue", iso(lastReal.getLong("t"))))
+                      .put("sLat", dv(sLat)).put("sLng", dv(sLng)).put("since", new JSONObject().put("timestampValue", iso(since)))
+                      .put("idleLogged", bv(false)).put("src", sv("apk")).put("svc", bv(true)).put("ph", ph).put("gpsOff", bv(lastOff));
+                  if (lastOff) f.put("offAt", new JSONObject().put("timestampValue", iso(offAt)));
+                  writes.put(new JSONObject()
+                      .put("update", new JSONObject().put("name", P + "/users/" + uid).put("fields", new JSONObject().put("lastLoc", new JSONObject().put("mapValue", new JSONObject().put("fields", f)))))
+                      .put("updateMask", new JSONObject().put("fieldPaths", new JSONArray().put("lastLoc")))
+                      .put("updateTransforms", new JSONArray().put(new JSONObject().put("fieldPath", "lastLoc.seen").put("setToServerValue", "REQUEST_TIME"))));
+                }
+                String body = new JSONObject().put("writes", writes).toString();
                 int[] code = {0};
                 http("https://firestore.googleapis.com/v1/" + P + ":commit", "application/json", body, token(false), code);
                 if (code[0] == 401 || code[0] == 403) http("https://firestore.googleapis.com/v1/" + P + ":commit", "application/json", body, token(true), code);
                 if (code[0] >= 400) throw new Exception("write " + code[0]);
-                lastOk = now; lastErr = "";
-                ReminderReceiver.arm(this);
+                p.edit().putLong("sLat", Double.doubleToLongBits(sLat)).putLong("sLng", Double.doubleToLongBits(sLng)).putLong("since", since).apply();
+                lastOk = System.currentTimeMillis(); lastErr = "";
+                return true;
               } catch (Exception e) {
                 lastErr = String.valueOf(e.getMessage());
-                lastSent = System.currentTimeMillis() - EVERY_MS + 30000;  // retry in ~30 s
+                return false;
               }
             }
 
@@ -557,7 +653,7 @@ jobs:
           t = open(m).read()
           add = ''
           for p in ['ACCESS_BACKGROUND_LOCATION', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION',
-                    'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_LOCATION', 'RECEIVE_BOOT_COMPLETED', 'POST_NOTIFICATIONS', 'INTERNET', 'WAKE_LOCK']:
+                    'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_LOCATION', 'RECEIVE_BOOT_COMPLETED', 'POST_NOTIFICATIONS', 'INTERNET', 'WAKE_LOCK', 'ACCESS_NETWORK_STATE']:
               if 'android.permission.' + p + '"' not in t: add += '    <uses-permission android:name="android.permission.' + p + '" />\n'
           t = t.replace('<application', add + '    <application', 1)
           comp = """        <service android:name=".TrackService" android:exported="false" android:foregroundServiceType="location" android:stopWithTask="false" />
